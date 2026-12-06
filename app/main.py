@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import ValidationError
 
 from .engine import ApiError, DrillManager
-from .schemas import DrillConfigIn, LogIn
+from .repair import LogRepairer
+from .schemas import HOST_IDS, DrillConfigIn, LogIn
 from .volume import VolumeStore
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -109,17 +111,22 @@ def create_app(manager: DrillManager | None = None) -> FastAPI:
         volume_root = os.environ.get("SHARED_VOLUME_DIR", str(BASE_DIR / "data" / "shared"))
         manager = DrillManager(VolumeStore(volume_root))
 
+    repairer = LogRepairer(manager.volume)
+
     app = FastAPI(
         title="UPS 停电停机演练 API",
-        version="1.0.0",
+        version="1.1.0",
         description=(
             "机房停电应急演练：向两台日志主机提交日志，设置落盘延迟、关机回执延迟、"
             "主机失联与 UPS 剩余供电时间；断电后主机拒收新日志、先落盘再关机；"
             "双主机确认后才停共享存储；UPS 耗尽仍未确认则失败并列出未确认设备；"
-            "终判后迟到回执不改判。共享卷日志可从磁盘回读。"
+            "终判后迟到回执不改判。共享卷日志可从磁盘回读；"
+            "新增按演练号+主机的 JSONL 末行修复 API（补换行 / 坏尾隔离 / 坏行报偏移），"
+            "服务重启后仍可修复卷上旧文件。"
         ),
     )
     app.state.manager = manager
+    app.state.repairer = repairer
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -129,10 +136,10 @@ def create_app(manager: DrillManager | None = None) -> FastAPI:
 
     @app.exception_handler(ApiError)
     async def _api_error_handler(_request: Any, exc: ApiError) -> JSONResponse:
-        return JSONResponse(
-            status_code=exc.status,
-            content={"error": {"code": exc.code, "message": exc.message}},
-        )
+        error: dict[str, Any] = {"code": exc.code, "message": exc.message}
+        if exc.details is not None:
+            error["details"] = exc.details
+        return JSONResponse(status_code=exc.status, content={"error": error})
 
     @app.get("/healthz", tags=["meta"], summary="健康检查")
     async def healthz() -> dict[str, Any]:
@@ -203,16 +210,74 @@ def create_app(manager: DrillManager | None = None) -> FastAPI:
         summary="从共享卷磁盘回读本次演练实际落盘的日志（JSONL 源文件）",
     )
     async def read_volume_logs(drill_id: str) -> dict[str, Any]:
-        manager.get(drill_id)  # 404 校验
+        # 直接以卷上文件为准：服务/进程重启后内存演练状态丢失，
+        # 但旧演练的 JSONL 仍在卷上，此接口照样可读回完整记录。
         return manager.volume.read_drill(drill_id)
 
     @app.get(
         "/api/volume/files",
         tags=["volume"],
-        summary="列出共享卷上的全部文件（真实文件系统视图）",
+        summary="列出共享卷上的全部文件（真实文件系统视图，含 quarantine 隔离尾片）",
     )
     async def list_volume_files() -> dict[str, Any]:
         return {"volume_root": str(manager.volume.root), "files": manager.volume.list_files()}
+
+    # ----------------------------------------------------- JSONL 末行修复
+
+    def _validate_repair_target(drill_id: str, host_id: str) -> None:
+        if host_id not in HOST_IDS:
+            raise ApiError(
+                404,
+                "UNKNOWN_HOST",
+                f"未知主机 id: {host_id}，只支持 {HOST_IDS}",
+                {"host_id": host_id, "supported": list(HOST_IDS)},
+            )
+        # drill_id 合法性由 VolumeStore.host_log_path 的组件校验兜底，
+        # 这里先转成统一的 400 错误体。
+        try:
+            manager.volume.host_log_path(drill_id, host_id)
+        except ValueError as exc:
+            raise ApiError(400, "INVALID_DRILL_ID", str(exc)) from exc
+
+    @app.get(
+        "/api/drills/{drill_id}/hosts/{host_id}/logs/repair",
+        tags=["volume-repair"],
+        summary="诊断某主机 JSONL 末行损坏类型与字节偏移（只读，不改文件）",
+    )
+    async def diagnose_host_log_repair(drill_id: str, host_id: str) -> dict[str, Any]:
+        _validate_repair_target(drill_id, host_id)
+        return await asyncio.to_thread(repairer.diagnose, drill_id, host_id)
+
+    @app.post(
+        "/api/drills/{drill_id}/hosts/{host_id}/logs/repair",
+        tags=["volume-repair"],
+        summary=(
+            "按演练号+主机修复共享卷 JSONL 末行：完整缺换行只补换行；"
+            "未换行坏尾原字节隔离并截断；已换行坏记录报偏移且文件原样保留"
+        ),
+    )
+    async def repair_host_logs(drill_id: str, host_id: str) -> dict[str, Any]:
+        _validate_repair_target(drill_id, host_id)
+        # 阻塞式字节扫描/改写放到工作线程；与引擎的 to_thread 追加落盘
+        # 通过 VolumeStore 的同路径 threading.Lock 串行化。
+        return await asyncio.to_thread(repairer.repair, drill_id, host_id)
+
+    # 短路径别名：/hosts/{h}/repair 与 /hosts/{h}/logs/repair 等价，
+    # 方便值班脚本与外部调用方选择；二者共用同一处理函数与锁逻辑。
+    app.add_api_route(
+        "/api/drills/{drill_id}/hosts/{host_id}/repair",
+        diagnose_host_log_repair,
+        methods=["GET"],
+        tags=["volume-repair"],
+        summary="诊断某主机 JSONL 末行损坏（短路径别名，同 logs/repair）",
+    )
+    app.add_api_route(
+        "/api/drills/{drill_id}/hosts/{host_id}/repair",
+        repair_host_logs,
+        methods=["POST"],
+        tags=["volume-repair"],
+        summary="按演练号+主机修复 JSONL 末行（短路径别名，同 logs/repair）",
+    )
 
     # ------------------------------------------------------------- 一键场景
 

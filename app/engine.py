@@ -60,11 +60,20 @@ STORAGE_CONFIRMED = "confirmed"
 class ApiError(Exception):
     """带 HTTP 状态码与机器可读 code 的业务错误。"""
 
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        details: dict[str, Any] | None = None,
+    ):
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
+        # 可选的结构化细节（如坏记录字节偏移、隔离文件位置、底层原因），
+        # 由统一异常处理器放进 error.details，便于值班员/脚本定位。
+        self.details = details
 
 
 def now_iso() -> str:

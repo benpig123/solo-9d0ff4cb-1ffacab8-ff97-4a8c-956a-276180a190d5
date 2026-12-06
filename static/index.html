@@ -101,6 +101,14 @@
                  font-family:ui-monospace,SFMono-Regular,Menlo,monospace; color:#cbd5e1; background:var(--chip); }
   .empty { color:var(--muted); font-size:13px; padding:14px; text-align:center; }
   .mono { font-family:ui-monospace,monospace; }
+  .repairbar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:0 0 10px;
+               padding:9px 10px; border:1px dashed var(--line); border-radius:10px; background:var(--chip); }
+  .repairbar select { width:84px; padding:7px 8px; }
+  .repairresult { display:none; margin:0 0 10px; font-size:12.5px; line-height:1.6; padding:9px 12px;
+                  border-radius:9px; border:1px solid var(--line); background:var(--panel2); color:var(--text); word-break:break-all; }
+  .repairresult.show { display:block; }
+  .repairresult.bad { border-color:var(--bad); background:rgba(239,68,68,.1); color:#fca5a5; }
+  .repairresult.good { border-color:var(--ok); background:rgba(34,197,94,.09); color:#86efac; }
   .toolbar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   .pill { font-size:11px; color:var(--muted); border:1px solid var(--line); border-radius:999px; padding:2px 10px;}
   footer { text-align:center; color:var(--muted); font-size:12px; padding:20px; }
@@ -218,13 +226,23 @@
             <span class="spacer" style="flex:1"></span>
             <button class="ghost" style="padding:6px 10px" onclick="refreshVolume()">刷新卷</button>
           </h2>
+          <div class="repairbar">
+            <span class="muted" style="font-size:12px">🧰 末行修复（按演练号+主机，直接作用于卷文件）：</span>
+            <select id="repairHost">
+              <option value="h1">h1</option><option value="h2">h2</option>
+            </select>
+            <button class="ghost" style="padding:7px 12px" onclick="repairLog('diagnose')">🔍 诊断末行</button>
+            <button class="ok" style="padding:7px 12px" onclick="repairLog('repair')">🔧 修复末行</button>
+            <span class="muted" style="font-size:11.5px">完整缺换行只补换行；坏尾原字节隔离；已换行坏记录报偏移且不动文件</span>
+          </div>
+          <div id="repairResult" class="repairresult"></div>
           <div id="volume"><div class="empty">创建演练并落盘后，这里直接读取卷上 JSONL 文件</div></div>
         </div>
       </div>
     </div>
   </div>
 </div>
-<footer>FastAPI 停机演练 · 状态保存在单进程内存，日志真实写入共享卷目录（Compose 命名卷 /data/shared）· 自测见 tests/ 与 scripts/api_drill.py</footer>
+<footer>FastAPI 停机演练 · 状态保存在单进程内存，日志真实写入共享卷目录（Compose 命名卷 /data/shared）· 支持按演练号+主机修复 JSONL 末行（补换行/坏尾隔离/坏行报偏移）· 自测见 tests/、scripts/api_drill.py 与 scripts/repair_demo.py</footer>
 
 <script>
 let currentId = null;
@@ -423,10 +441,51 @@ async function refreshVolume() {
     box.innerHTML = vd.files.map(f => `
       <div class="volfile">
         <div class="vh"><b class="mono">${esc(f.path)}</b>
-          <span class="pill">${f.record_count} 条</span><span class="pill">${f.size_bytes} B</span></div>
+          <span class="pill">${f.record_count} 条</span><span class="pill">${f.size_bytes} B</span>
+          <span class="spacer" style="flex:1"></span>
+          <button class="ghost" style="padding:4px 9px;font-size:11px" onclick="repairLog('diagnose','${esc(f.host_id)}')">诊断</button>
+          <button class="warn" style="padding:4px 9px;font-size:11px" onclick="repairLog('repair','${esc(f.host_id)}')">修复末行</button>
+        </div>
         <pre>${esc(f.records.map(r => JSON.stringify(r)).join('\n'))}</pre>
       </div>`).join('');
   } catch (e) { document.getElementById('volume').innerHTML = '<div class="empty">读取卷失败：' + esc(e.message) + '</div>'; }
+}
+
+function formatRepairResult(r) {
+  const parts = [];
+  const title = r.action ? r.action : r.classification;
+  parts.push(`<b>${esc(title)}</b>`);
+  if (r.message) parts.push(esc(r.message));
+  if (r.tail && r.tail.byte_offset != null) {
+    parts.push(`坏尾偏移 <span class="mono">${r.tail.byte_offset}</span> / ${r.tail.byte_length} B`);
+  }
+  if (r.bad_record) {
+    parts.push(`坏记录：第 ${r.bad_record.line_number} 行，字节偏移 <span class="mono">${r.bad_record.byte_offset}</span>`);
+  }
+  if (r.quarantine) {
+    parts.push(`隔离文件 <span class="mono">${esc(r.quarantine.path)}</span>（${r.quarantine.bytes} B${r.quarantine.reused ? '，复用既有尾片' : ''}）`);
+  }
+  if (r.readable_records_after != null) parts.push(`修复后可读记录 ${r.readable_records_after} 条`);
+  return parts.join('；');
+}
+
+async function repairLog(mode, hostId) {
+  if (!currentId) { alert('请先创建演练或运行一键场景'); return; }
+  const host = hostId || document.getElementById('repairHost').value;
+  const box = document.getElementById('repairResult');
+  box.className = 'repairresult show';
+  box.textContent = (mode === 'diagnose' ? '正在诊断' : '正在修复') + ' ' + host + ' …';
+  try {
+    const path = `/api/drills/${currentId}/hosts/${host}/logs/repair`;
+    const r = await api(path, mode === 'repair' ? { method: 'POST' } : undefined);
+    box.className = 'repairresult show good';
+    box.innerHTML = formatRepairResult(r);
+    if (mode === 'repair') await refreshVolume();
+  } catch (e) {
+    box.className = 'repairresult show bad';
+    box.textContent = (mode === 'diagnose' ? '诊断' : '修复') + '被拒绝/失败：' + e.message +
+      '（已换行坏记录等情形下文件按规程原样保留，请看返回的字节偏移与 details）';
+  }
 }
 
 async function refresh() {
